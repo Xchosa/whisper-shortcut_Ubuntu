@@ -3,9 +3,11 @@ services:
   transcription:
     build:
       context: ./apps/linux/services/transcription
+      args:
+        MODEL: ${LOCAL_TRANSCRIPTION_MODEL:-small}
     ports:
       - "127.0.0.1:8765:8000"
-    cpus: 4
+    cpus: 3
     mem_limit: 4g
     pids_limit: 128
     read_only: true

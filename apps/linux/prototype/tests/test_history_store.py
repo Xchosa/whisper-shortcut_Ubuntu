@@ -1,3 +1,4 @@
+from contextlib import closing
 import os
 from pathlib import Path
 import sqlite3
@@ -84,7 +85,7 @@ class HistoryStoreTests(unittest.TestCase):
 
     def test_unknown_schema_is_not_modified(self):
         path = self.root / "history.sqlite3"
-        with sqlite3.connect(path) as db:
+        with closing(sqlite3.connect(path)) as db, db:
             db.execute("PRAGMA user_version=99")
         before = path.read_bytes()
         with self.assertRaises(HistoryError):

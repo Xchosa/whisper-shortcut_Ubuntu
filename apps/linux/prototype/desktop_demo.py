@@ -19,6 +19,7 @@ from gi.repository import Gdk, Gio, GLib, Gsk, Gst, Gtk, Secret
 from transcription_config import ConfigError, load_config
 from transcription_client import TranscriptionError
 from transcription_job import TranscriptionJob
+from meeting import Meeting
 from history_store import HistoryStore, HistoryError, export_text
 from history_panel import HistoryPanel
 
@@ -76,6 +77,7 @@ class Demo(Gtk.Application):
         self.pending_quit = False
         self.pending_toggle = False
         self.transcription_task = None
+        self.live_error = None
         self.transcript_text = ""
         self.visible_provider = "local"
 
@@ -109,7 +111,7 @@ class Demo(Gtk.Application):
         page = Gtk.ScrolledWindow()
         page.set_child(box)
         self.window.set_child(page)
-        warning = Gtk.Label(label=_("Transcription uses the local container by default. OpenRouter requires explicit cloud configuration. Nothing is transcribed until you click Transcribe."),
+        warning = Gtk.Label(label=_("German meeting mode transcribes locally while recording. Other recordings wait for Transcribe. OpenRouter requires explicit cloud configuration."),
                             wrap=True, xalign=0)
         box.append(warning)
         self.status = Gtk.Label(label=_("Idle"), wrap=True, xalign=0)
@@ -131,6 +133,8 @@ class Demo(Gtk.Application):
         self.monitor.set_text("@DEFAULT_MONITOR@")
         box.append(self.monitor)
         for label, callback in [
+            ("Start German meeting (microphone + system, live local transcription)",
+             lambda *_: self.start_meeting()),
             ("Record microphone", lambda *_: self.start_capture("microphone")),
             ("Record system audio", lambda *_: self.start_capture("system")),
             ("Record microphone + system audio", lambda *_: self.start_capture("combined")),
@@ -229,6 +233,18 @@ class Demo(Gtk.Application):
             self.request_quit()
         return True
 
+    def start_meeting(self):
+        try:
+            config = load_config()
+        except ConfigError as error:
+            self.say(str(error))
+            return
+        if config.provider != "local":
+            self.say("Switch to local transcription to start a German meeting.")
+            return
+        if self.start_capture("combined"):
+            self.start_job(config, live=True)
+
     def start_capture(self, mode):
         self.pending_toggle = False
         if self.state not in {"idle", "playing"}:
@@ -251,6 +267,7 @@ class Demo(Gtk.Application):
             self.say(str(error))
             return
         self.entry_id = entry.id
+        self.live_error = None
         self.audio_path = self.history.audio_path(entry.id)
         self.transcript_text = ""
         self.transcript_buffer.set_text("")
@@ -258,7 +275,8 @@ class Demo(Gtk.Application):
         try:
             pipeline = Gst.parse_launch(
                 "audiomixer name=mix ! audioconvert ! audioresample ! "
-                "audio/x-raw,format=S16LE,rate=16000,channels=1 ! wavenc ! filesink name=output")
+                "audio/x-raw,format=S16LE,rate=16000,channels=1 ! wavenc ! "
+                "filesink buffer-mode=unbuffered name=output")
             self.pipeline = pipeline
             pipeline.get_by_name("output").set_property("location", str(self.audio_path))
             sources = []
@@ -291,6 +309,7 @@ class Demo(Gtk.Application):
             if pipeline.set_state(Gst.State.PLAYING) == Gst.StateChangeReturn.FAILURE:
                 raise RuntimeError("Audio start failed")
             self.say("Recording — use Stop to finalize or Cancel to delete.")
+            return True
         except Exception:
             self.release_pipeline()
             self.state = "idle"
@@ -308,15 +327,29 @@ class Demo(Gtk.Application):
             # preserve it for retry. Failed captures are retained but may be incomplete.
             self.release_pipeline()
             was_capture = self.state in {"recording", "stopping"}
+            if was_capture:
+                self.abort_live()
             self.state = "idle"
             if was_capture:
                 self.persist_status("mark_failed", "capture")
             self.say("Audio operation failed. Check device availability.")
         elif message.type == Gst.MessageType.EOS:
-            was_capture = self.state == "stopping"
+            was_capture = self.state in {"recording", "stopping"}
             self.release_pipeline()
             self.state = "idle"
             if was_capture and not self.persist_status("mark_ready"):
+                self.abort_live()
+                return
+            if was_capture and self.transcription_task:
+                if not self.persist_status("mark_transcribing"):
+                    self.abort_live()
+                    return
+                self.state = "transcribing"
+                self.transcription_task.transcriber.final.set()
+                self.say("Transcribing locally…")
+                return
+            if was_capture and self.live_error:
+                self.say(TranscriptionError(self.live_error).message)
                 return
             self.say("Recording saved locally. Listen back to verify both content and sources."
                      if was_capture else "Playback finished.")
@@ -325,8 +358,22 @@ class Demo(Gtk.Application):
 
     def tick(self):
         if self.state == "recording":
-            self.status.set_text(_("Recording — seconds elapsed: {seconds}").format(
-                seconds=int(time.monotonic() - self.started_at)))
+            message = _("Recording — seconds elapsed: {seconds}").format(
+                seconds=int(time.monotonic() - self.started_at))
+            if self.transcription_task:
+                message += _(" · Minutes transcribed: {n}").format(
+                    n=self.transcription_task.transcriber.progress[0])
+            elif self.live_error:
+                message += _(" · Transcription paused. Retry after stopping.")
+            self.status.set_text(message)
+        elif self.state == "transcribing" and self.transcription_task.config.provider == "local":
+            done, total, eta = self.transcription_task.transcriber.progress
+            if total:
+                message = _("Transcribing part {n} of {total}").format(n=min(done+1, total), total=total)
+                if eta is not None and eta > time.monotonic():
+                    seconds = max(1, round(eta - time.monotonic()))
+                    message += _(" · About {seconds} s left").format(seconds=seconds)
+                self.status.set_text(message)
         return True
 
     def stop(self):
@@ -343,6 +390,7 @@ class Demo(Gtk.Application):
             self.cancel(delete_audio=False)
 
     def stop_failed(self):
+        self.abort_live()
         self.stop_timeout = None
         self.release_pipeline()
         self.state = "idle"
@@ -382,6 +430,11 @@ class Demo(Gtk.Application):
             self.refresh_history()
         return True
 
+    def abort_live(self):
+        if self.transcription_task:
+            self.transcription_task.cancel()
+            self.transcription_task = None
+
     def cancel(self, delete_audio=None):
         self.pending_toggle = False
         if self.state == "exporting":
@@ -392,6 +445,7 @@ class Demo(Gtk.Application):
             return
         if delete_audio is None:
             delete_audio = self.state in {"recording", "stopping"}
+        self.abort_live()
         self.release_pipeline()
         self.state = "idle"
         if delete_audio and not self.delete_audio():
@@ -431,19 +485,33 @@ class Demo(Gtk.Application):
             return
         if not self.persist_status("mark_transcribing"):
             return
-        job = TranscriptionJob(self.audio_path, config,
-                               lambda callback: GLib.idle_add(callback),
-                               self.finish_transcription)
+        self.start_job(config)
+
+    def start_job(self, config, live=False):
+        options = {}
+        if config.provider == "local":
+            options = dict(transcriber=Meeting(self.history, self.entry_id, live), timeout=12*3600)
+        job = TranscriptionJob(self.audio_path, config, GLib.idle_add,
+                               self.finish_transcription, **options)
         self.transcription_task = job
-        self.state = "transcribing"
-        self.say("Transcribing locally…" if config.provider == "local" else "Transcribing with OpenRouter…")
+        if not live:
+            self.state = "transcribing"
+            self.say("Transcribing locally…" if config.provider == "local" else "Transcribing with OpenRouter…")
         try:
             job.start()
         except Exception:
+            if live:
+                self.abort_live()
+                self.live_error = "local_unavailable"
+                return
             self.cancel_transcription()
             self.say("Transcription could not start. Your recording is kept for retry.")
 
     def finish_transcription(self, job, text, error):
+        if self.transcription_task is job and self.state in {"recording", "stopping"}:
+            self.transcription_task = None
+            self.live_error = error or "response"
+            return
         if self.transcription_task is not job or self.state != "transcribing":
             return
         self.transcription_task = None
@@ -503,7 +571,8 @@ class Demo(Gtk.Application):
             if removed:
                 self.audio_path = None
             self.refresh_history()
-            self.say("Transcript saved locally. Use Copy or Export to share it.")
+            self.say("Transcript saved locally. Use Copy or Export to share it." if removed else
+                     "Transcript saved. Audio retained for review.")
         except HistoryError as error:
             self.say(str(error))
 

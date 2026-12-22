@@ -20,33 +20,63 @@ normal Docker bridge (not an egress firewall), and publishes only
 `127.0.0.1:8765`. The GUI handles the microphone; no audio device or personal
 folder is mounted into the container.
 
+### German meetings
+
+Select your microphone and the monitor of the output used by your conference.
+Use headphones to reduce echo. Click **Start German meeting** to record both
+sources and start local processing. This button requires local mode. Every
+complete minute is transcribed in order on one worker. **Stop and finalize**
+finishes the last fragment and displays the saved result. During capture the
+status shows completed minutes; after Stop it shows progress and, when enough
+timing data exists, approximate remaining seconds. The container is capped at
+three CPUs. The target of under 15 minutes after a one-hour call needs testing
+under actual call load on the target laptop.
+
+The app writes one growing 16 kHz mono PCM WAV (about 230 MB per two hours).
+Minute boundaries can split words. The audio is mixed; no speaker labels.
+Completed minute texts are checkpointed in private history. After interruption,
+open the entry and click **Transcribe recording (local CPU)** to resume. Matching
+audio, model and dictionary reuse their checkpoints. Recovery also supports
+GStreamer 1.24's unfinished standard PCM header; arbitrary damage or unwritten
+audio cannot be recovered. **Cancel operation during recording discards the
+recording and checkpoints**. Cancelling after Stop during transcription keeps them.
+
+German is fixed for all local recordings. Optionally put space- or newline-separated
+terms in `dictionary.txt` next to `history.sqlite3` (UTF-8, max 180 bytes).
+These hints go only to the local model. Excessive word or phrase repetitions
+trigger one extra pass on that minute. Persistent loops are marked with the
+minute start and `unverständlich`; the WAV is retained for playback until entry
+deletion. Entirely empty results remain retryable. Silence within meetings is skipped.
+
+### Manual transcription
+
 1. Select a microphone source and click **Record microphone**.
 2. Click **Stop and finalize** and wait until the recording is saved.
 3. Click **Transcribe recording (local CPU)**.
 4. Read the **Transcript** field; **Copy transcript** copies it explicitly.
 
-No transcription starts on launch, recording Stop, or playback. During
+Outside the explicit meeting mode, no transcription starts on launch, Stop, or playback. During
 transcription, Cancel stops the UI operation, attempts to close the connection,
 and retains the WAV for retry. The model may finish its already-started CPU work
 before becoming available for another request. No automatic cloud fallback or
-request retry is performed. Delete an entry explicitly through the history controls.
+network retry is performed. Delete an entry explicitly through the history controls.
 
-The small multilingual `base` model supports testing German/English; recording
+The default multilingual `small` model is configured for German; recording
 quality and recognition accuracy still need evaluation on your own speech. It
 uses faster-whisper 1.2.1 / CPU INT8, with PyAV 16.0.1 pinned for compatibility.
 The Docker build decodes a synthetic WAV so incompatible decoder updates fail
-before deployment. Model revision is pinned in the Dockerfile.
+before deployment. Model revisions are pinned in `weights.py`.
 
 ## Current limits and privacy
 
-- WAV only, at most five minutes and 20 MiB. Longer meetings need a later chunking
-  implementation; this prototype rejects them rather than truncating.
+- Local: app WAV recordings including two-hour meetings, one minute per request,
+  240 s socket timeout and 12 h overall deadline. Cloud: five minutes and 20 MiB max.
 - Transcripts and recording metadata are stored in a private SQLite database at
   `$XDG_DATA_HOME/whispershortcut/history.sqlite3`, or
   `~/.local/share/whispershortcut/history.sqlite3` when XDG_DATA_HOME is unset.
   App/recording directories use mode 0700; database/audio/export files use 0600.
   These are local plaintext files, protected by OS permissions, not encryption.
-- Successful transcription saves the text before deleting its audio. Failed,
+- Successful transcription saves the text before deleting its audio (except review markers). Failed,
   cancelled-transcription and untranscribed recordings remain across restarts,
   including when a new recording starts. There is no automatic expiry or pruning.
   Explicit cancellation of an active capture discards that unfinished recording.
@@ -82,7 +112,7 @@ Local mode works without an env file. Optional development settings:
 ```dotenv
 TRANSCRIPTION_PROVIDER=local
 LOCAL_TRANSCRIPTION_URL=http://127.0.0.1:8765
-LOCAL_TRANSCRIPTION_MODEL=base
+LOCAL_TRANSCRIPTION_MODEL=small
 ```
 
 The run script resolves `env/.env` in the main checkout even from a worktree;
@@ -90,6 +120,27 @@ The run script resolves `env/.env` in the main checkout even from a worktree;
 win over file values. This parser supports simple `KEY=value`, quotes, comments
 and `export`; it never sources shell code or expands variables. Real files stay
 ignored. `env/.env.example` contains placeholders only.
+
+Existing explicit `base` settings still select that model. After changing models,
+rerun `start-local-transcription.sh` when idle and launch the app with the same
+configuration. The initial build downloads only the selected model.
+
+### Local benchmark
+
+```bash
+python3 scripts/linux/benchmark-meeting.py /path/to/meeting.wav
+# Optional reference: exact words of the first minute (UTF-8)
+python3 scripts/linux/benchmark-meeting.py /path/to/meeting.wav --models base small --reference /path/to/reference.txt
+```
+
+Use a representative minute of 16 kHz mono PCM16 speech. By default the script
+builds separate `small`, `medium` and `large-v3-turbo` images (several GB of
+downloads and disk space). Audio and reference enter only disposable offline
+containers via stdin. The running app service is untouched. Output includes
+inference time excluding model loading, word count, retry and unresolved flags,
+optional case-insensitive word error rate, and estimated minutes left after a
+60-minute call if all minutes cost the same. A silent sample or a low word count
+can give misleading timings. Measure under typical conference load.
 
 OpenRouter is an **explicit optional alternative**, not live-validated here:
 
@@ -126,6 +177,9 @@ bash scripts/linux/test.sh
 bash scripts/linux/run-prototype.sh --smoke-test
 # Synthetic history/restart/export/delete desktop check in an isolated data root:
 /usr/bin/python3 scripts/linux/tests/check-history-desktop.py
+# Synthetic GStreamer capture, interrupted WAV and GTK meeting lifecycle:
+/usr/bin/python3 scripts/linux/tests/check-meeting-wav.py
+/usr/bin/python3 scripts/linux/tests/check-meeting-desktop.py
 ```
 
 The smoke check refuses to replace an existing instance. Quit normally before a

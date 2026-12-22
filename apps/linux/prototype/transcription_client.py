@@ -12,6 +12,7 @@ MAX_AUDIO_BYTES = 20 * 1024 * 1024
 MAX_AUDIO_SECONDS = 300
 MAX_RESPONSE_BYTES = 1024 * 1024
 REQUEST_TIMEOUT = 65
+LOCAL_TIMEOUT = 240
 
 
 class TranscriptionError(Exception):
@@ -31,6 +32,8 @@ class TranscriptionError(Exception):
         "local_busy": "The local model is busy. Try again shortly.",
         "local_service": "The local transcription service rejected the request or could not transcribe it.",
         "cancelled": "Transcription cancelled. Your recording is kept for retry.",
+        "storage": "Could not save meeting progress. The recording is kept.",
+        "terms": "Check the local dictionary (UTF-8, up to 180 bytes).",
     }
 
     def __init__(self, code):
@@ -71,10 +74,19 @@ def read_audio(path: Path, cancelled) -> bytes:
 
 def transcribe(path, config, cancelled, attach_connection, *, connection_factory=None) -> str:
     audio = read_audio(path, cancelled)
-    body = json.dumps({
+    return send_audio(audio, config, cancelled, attach_connection,
+                      connection_factory=connection_factory)
+
+
+def send_audio(audio, config, cancelled, attach_connection, *, connection_factory=None,
+               terms="", minute=None):
+    request = {
         "model": config.model,
         "input_audio": {"data": base64.b64encode(audio).decode("ascii"), "format": "wav"},
-    }).encode("utf-8")
+    }
+    if terms and config.provider == "local":
+        request["hotwords"] = terms
+    body = json.dumps(request).encode("utf-8")
     check_cancelled(cancelled)
     connection = None
     local = config.provider == "local"
@@ -83,7 +95,7 @@ def transcribe(path, config, cancelled, attach_connection, *, connection_factory
         if local:
             host, port = local_address(config.base_url)
             factory = connection_factory or http.client.HTTPConnection
-            connection = factory(host, port, timeout=REQUEST_TIMEOUT)
+            connection = factory(host, port, timeout=LOCAL_TIMEOUT)
             endpoint = "/v1/audio/transcriptions"
         else:
             factory = connection_factory or http.client.HTTPSConnection
@@ -121,6 +133,11 @@ def transcribe(path, config, cancelled, attach_connection, *, connection_factory
         except (ValueError, UnicodeError):
             raise TranscriptionError("response") from None
         text = payload.get("text") if isinstance(payload, dict) else None
+        if local and minute is not None and text == "":
+            if payload.get("unclear") is True:
+                return f"[{minute:02d}:00 unverständlich]"
+            if payload.get("silence") is True:
+                return ""
         if not isinstance(text, str) or not text.strip():
             raise TranscriptionError("response")
         return text.strip()

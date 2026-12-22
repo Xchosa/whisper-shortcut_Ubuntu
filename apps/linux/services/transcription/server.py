@@ -5,11 +5,12 @@ import io
 import json
 import logging
 import os
+import re
 import threading
 import wave
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-MODEL_NAME = "base"
+MODEL_NAME = os.getenv("LOCAL_TRANSCRIPTION_MODEL", "small")
 MAX_REQUEST_BYTES = 30 * 1024 * 1024
 MAX_AUDIO_BYTES = 20 * 1024 * 1024
 MAX_SECONDS = 300
@@ -38,8 +39,38 @@ def load_model(factory=None):
     if factory is None:
         from faster_whisper import WhisperModel
         factory = WhisperModel
-    return factory("/models/base", device="cpu", compute_type="int8",
+    return factory("/models/whisper", device="cpu", compute_type="int8",
                    cpu_threads=4, num_workers=1, local_files_only=True)
+
+
+def looping(text):
+    words = re.findall(r"\w+", text.casefold())
+    # Also catches hyphenated runs and phrases spanning segment boundaries.
+    for width in range(1, 9):
+        run = 0
+        for i in range(width, len(words)):
+            run = run + 1 if words[i] == words[i-width] else 0
+            if run >= max(7, 3 * width):
+                return True
+    return False
+
+
+def recognize(model, data, terms):
+    options = dict(task="transcribe", language="de", beam_size=3,
+                   vad_filter=True, vad_parameters=dict(min_silence_duration_ms=500,
+                                                       speech_pad_ms=300),
+                   condition_on_previous_text=False, temperature=(0.0, 0.2),
+                   best_of=2, compression_ratio_threshold=2.2,
+                   repetition_penalty=1.1, hotwords=terms or None)
+    segments, _ = model.transcribe(io.BytesIO(data), **options)
+    text = "".join(s.text for s in segments).strip()
+    if not looping(text):
+        return text, False
+    # One independent retry of the affected minute, without vocabulary bias.
+    options.update(no_repeat_ngram_size=6, hotwords=None, temperature=0.0)
+    segments, _ = model.transcribe(io.BytesIO(data), **options)
+    retry = "".join(s.text for s in segments).strip()
+    return (retry, True) if retry and not looping(retry) else (None, True)
 
 
 def make_server(model, host="0.0.0.0", port=8000):
@@ -91,18 +122,23 @@ def make_server(model, host="0.0.0.0", port=8000):
                     content = self.rfile.read(length)
                     if len(content) != length:
                         raise ValueError()
-                    data = decode_request(json.loads(content))
+                    payload = json.loads(content)
+                    data = decode_request(payload)
+                    terms = payload.get("hotwords", "")
+                    if not isinstance(terms, str) or len(terms.encode()) > 180:
+                        raise ValueError()
                 except (ValueError, TypeError, binascii.Error, wave.Error, EOFError, OSError):
                     self.reply(400, {"error": "invalid_request"})
                     return
                 # Iterate the generator while holding the gate: inference is lazy.
-                segments, info = model.transcribe(
-                    io.BytesIO(data), task="transcribe", beam_size=1,
-                    vad_filter=True, condition_on_previous_text=False, temperature=0)
-                text = "".join(segment.text for segment in segments).strip()
+                text, retried = recognize(model, data, terms)
+                if text is None:
+                    self.reply(200, {"text": "", "unclear": True, "retried": True})
+                    return
                 if len(text.encode("utf-8")) > 1024 * 1024:
                     raise ValueError()
-                self.reply(200, {"text": text, "language": info.language, "model": MODEL_NAME})
+                self.reply(200, {"text": text, "language": "de", "model": MODEL_NAME,
+                                 "silence": not text, "retried": retried})
             except Exception:
                 self.reply(500, {"error": "transcription_failed"})
             finally:

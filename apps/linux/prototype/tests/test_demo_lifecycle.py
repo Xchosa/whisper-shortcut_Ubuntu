@@ -15,7 +15,7 @@ from history_store import HistoryStore, HistoryError
 def demo_type():
     tree = ast.parse((Path(__file__).resolve().parents[1] / "desktop_demo.py").read_text())
     original = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "Demo")
-    names = {"cancel", "delete_audio", "stop", "set_sources", "message",
+    names = {"cancel", "abort_live", "delete_audio", "stop", "set_sources", "message",
              "do_command_line", "close_window", "transcribe_recording",
              "finish_transcription", "cancel_transcription", "copy_transcript", "delete_recording",
              "can_leave_text", "persist_status", "retry_save", "open_history",
@@ -50,6 +50,7 @@ class DemoLifecycleTests(unittest.TestCase):
         self.demo.pending_toggle = True
         self.demo.audio_path = None
         self.demo.transcription_task = None
+        self.demo.live_error = None
         self.demo.transcript_text = ""
         self.displayed = []
         self.copied = []
@@ -263,6 +264,29 @@ class DemoLifecycleTests(unittest.TestCase):
         self.demo.pending_quit = False
         self.demo.message(None, SimpleNamespace(type="eos"))
         self.assertEqual(self.demo.history.get(entry.id).status, "ready")
+
+    def test_live_eos_finishes_job_after_finalization(self):
+        entry = self.recording()
+        self.demo.state = "stopping"
+        signals = []
+        job = SimpleNamespace(transcriber=SimpleNamespace(
+            final=SimpleNamespace(set=lambda: signals.append(self.demo.state))))
+        self.demo.transcription_task = job
+        self.demo.message(None, SimpleNamespace(type="eos"))
+        self.assertEqual(signals, ["transcribing"])
+        self.assertEqual(self.demo.history.get(entry.id).status, "transcribing")
+
+    def test_live_failure_does_not_stop_capture(self):
+        entry = self.recording()
+        self.demo.state = "recording"
+        self.demo.transcription_task = object()
+        self.demo.finish_transcription(self.demo.transcription_task, None, "timeout")
+        self.assertEqual(self.demo.state, "recording")
+        self.assertIsNone(self.demo.transcription_task)
+        self.demo.state = "stopping"
+        self.demo.message(None, SimpleNamespace(type="eos"))
+        self.assertEqual(self.demo.history.get(entry.id).status, "ready")
+        self.assertTrue(self.demo.audio_path.exists())
 
     def test_new_capture_preserves_older_failed_recording(self):
         older = self.recording()

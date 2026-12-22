@@ -78,6 +78,10 @@ class HistoryStore:
             os.close(descriptor)
             self.database.chmod(0o600)
             self._initialize()
+            with self._connection() as db:
+                db.execute("""CREATE TABLE IF NOT EXISTS meeting_parts (
+                    entry_id TEXT, minute INTEGER, fingerprint TEXT, part TEXT NOT NULL,
+                    PRIMARY KEY(entry_id,minute))""")
             self._recover()
         except OSError:
             raise HistoryError() from None
@@ -131,12 +135,12 @@ class HistoryStore:
                 entry_id = path.stem
                 if path.is_symlink() or not re.fullmatch(r"[0-9a-f]{32}", entry_id):
                     continue
-                row = db.execute("SELECT status FROM entries WHERE id=?", (entry_id,)).fetchone()
+                row = db.execute("SELECT status,last_error FROM entries WHERE id=?", (entry_id,)).fetchone()
                 if row is None:
                     created = datetime.fromtimestamp(path.stat().st_mtime, timezone.utc).isoformat(timespec="seconds")
                     db.execute("INSERT INTO entries(id,created_at,updated_at,status) VALUES(?,?,?,'interrupted')",
                                (entry_id, created, now()))
-                elif row["status"] == "completed":
+                elif row["status"] == "completed" and row["last_error"] != "review":
                     try:
                         path.unlink(missing_ok=True)
                     except OSError:
@@ -202,16 +206,34 @@ class HistoryStore:
     def mark_cancelled(self, entry_id):
         self._status(entry_id, "ready")
 
+    def cached_part(self, entry_id, minute, fingerprint):
+        with self._connection() as db:
+            row = db.execute("""SELECT part FROM meeting_parts
+                             WHERE entry_id=? AND minute=? AND fingerprint=?""",
+                             (entry_id, minute, fingerprint)).fetchone()
+            return row[0] if row else None
+
+    def save_part(self, entry_id, minute, fingerprint, part):
+        with self._connection() as db:
+            db.execute("""INSERT OR REPLACE INTO meeting_parts
+                          SELECT id,?,?,? FROM entries WHERE id=?
+                          AND status IN ('recording','ready','transcribing')""",
+                       (minute, fingerprint, part, entry_id))
+
     def save_transcript(self, entry_id, text, provider, model):
         path = self.audio_path(entry_id)
         if not isinstance(text, str) or not text.strip() or len(text.encode("utf-8")) > MAX_TEXT_BYTES:
             raise HistoryError()
+        review = provider == "local" and ":00 unverständlich]" in text
         with self._connection() as db:
             changed = db.execute("""UPDATE entries SET status='completed',transcript=?,
-                provider=?,model=?,last_error='',updated_at=? WHERE id=? AND status!='completed'""",
-                (text, provider, model, now(), entry_id)).rowcount
+                provider=?,model=?,last_error=?,updated_at=? WHERE id=? AND status!='completed'""",
+                (text, provider, model, "review" if review else "", now(), entry_id)).rowcount
             if not changed:
                 raise HistoryError("entry")
+            db.execute("DELETE FROM meeting_parts WHERE entry_id=?", (entry_id,))
+        if review:
+            return False
         # Never unlink before the successful transaction exits/commits.
         try:
             path.unlink(missing_ok=True)
@@ -229,6 +251,7 @@ class HistoryStore:
             if not allow_active and row["status"] in {"recording", "transcribing"}:
                 raise HistoryError("busy")
             path.unlink(missing_ok=True)
+            db.execute("DELETE FROM meeting_parts WHERE entry_id=?", (entry_id,))
             db.execute("DELETE FROM entries WHERE id=?", (entry_id,))
 
     def delete(self, entry_id):

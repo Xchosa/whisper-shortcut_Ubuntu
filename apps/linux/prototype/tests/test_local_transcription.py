@@ -23,7 +23,7 @@ class LocalConfigurationTests(unittest.TestCase):
         with patch.dict(os.environ, {}, clear=True):
             config = load_config(Path("/nonexistent/config"))
         self.assertEqual(config.provider, "local")
-        self.assertEqual(config.model, "base")
+        self.assertEqual(config.model, "small")
         self.assertEqual(config.base_url, "http://127.0.0.1:8765")
         self.assertFalse(hasattr(config, "api_key"))
 
@@ -57,7 +57,7 @@ class LocalConfigurationTests(unittest.TestCase):
             _, endpoint, body, headers = connection.requests[0]
             self.assertEqual(endpoint, "/v1/audio/transcriptions")
             self.assertNotIn("Authorization", headers)
-            self.assertEqual(json.loads(body)["model"], "base")
+            self.assertEqual(json.loads(body)["model"], "small")
 
 
 class LocalServiceTests(unittest.TestCase):
@@ -91,17 +91,19 @@ class LocalServiceTests(unittest.TestCase):
             conn.close()
 
     def payload(self, **extra):
-        return json.dumps({"model": "base",
+        return json.dumps({"model": self.module.MODEL_NAME,
                            "input_audio": {"format": "wav", "data": base64.b64encode(wav_bytes()).decode()},
                            **extra}).encode()
 
     def test_health_and_valid_transcription(self):
         status, health = self.request("GET", "/health")
         self.assertEqual(status, 200)
-        self.assertEqual(health["model"], "base")
+        self.assertEqual(health["model"], self.module.MODEL_NAME)
         status, body = self.request(body=self.payload())
         self.assertEqual((status, body["text"]), (200, "Guten Morgen."))
         self.assertEqual(self.options["task"], "transcribe")
+        self.assertEqual(self.options["language"], "de")
+        self.assertEqual(self.options["beam_size"], 3)
 
     def test_rejects_origin_and_non_json_requests(self):
         status, body = self.request(body=self.payload(),
@@ -109,6 +111,24 @@ class LocalServiceTests(unittest.TestCase):
         self.assertEqual(status, 403)
         status, body = self.request(body=b"not-json", headers={"Content-Type": "text/plain"})
         self.assertEqual(status, 415)
+
+    def test_loops_and_retry(self):
+        self.assertFalse(self.module.looping("Ja, ja. Sehr, sehr gut."))
+        for repeated in ("wort " * 18, "Beispiel-" * 12, "noch ein Satz " * 10):
+            self.assertTrue(self.module.looping(repeated))
+        outputs = iter(["eins " * 20, "Korrektur", "zwei-" * 16, "drei " * 30])
+        options = []
+
+        def decode(audio, **kwargs):
+            options.append(kwargs)
+            return [SimpleNamespace(text=next(outputs))], None
+
+        model = SimpleNamespace(transcribe=decode)
+        self.assertEqual(self.module.recognize(model, b"", "Test"), ("Korrektur", True))
+        self.assertEqual(options[0]["hotwords"], "Test")
+        self.assertIsNone(options[1]["hotwords"])
+        self.assertEqual(self.module.recognize(model, b"", ""), (None, True))
+        self.assertEqual(len(options), 4)
 
     def test_invalid_requests_are_fixed_errors(self):
         for payload in [b"not-json", b"[]", self.payload(model="download-something"),

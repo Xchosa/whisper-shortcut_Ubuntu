@@ -32,7 +32,7 @@ class TranscriptionConfig:
 
 @dataclass(frozen=True)
 class LocalTranscriptionConfig:
-    model: str = "base"
+    model: str = "small"
     base_url: str = "http://127.0.0.1:8765"
     provider: str = field(default="local", init=False)
 
@@ -94,7 +94,7 @@ def load_config(env_file: Path | None = None) -> TranscriptionConfig | LocalTran
     provider = values.get("TRANSCRIPTION_PROVIDER", "local")
     if provider == "local":
         url = values.get("LOCAL_TRANSCRIPTION_URL", "http://127.0.0.1:8765")
-        model = values.get("LOCAL_TRANSCRIPTION_MODEL", "base")
+        model = values.get("LOCAL_TRANSCRIPTION_MODEL", "small")
         local_address(url)
         if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", model):
             raise ConfigError("invalid_config")

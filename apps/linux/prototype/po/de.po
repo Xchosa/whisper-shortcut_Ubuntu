@@ -137,8 +137,35 @@ msgstr "Stoppen Sie die Aufnahme oder brechen Sie diese vor dem Beenden ab."
 msgid "WhisperShortcut — Transcription prototype"
 msgstr "WhisperShortcut — Transkriptionsprototyp"
 
-msgid "Transcription uses the local container by default. OpenRouter requires explicit cloud configuration. Nothing is transcribed until you click Transcribe."
-msgstr "Die Transkription verwendet standardmäßig den lokalen Container. OpenRouter erfordert eine ausdrückliche Cloud-Konfiguration. Die Transkription startet erst mit einem Klick auf Transkribieren."
+msgid "German meeting mode transcribes locally while recording. Other recordings wait for Transcribe. OpenRouter requires explicit cloud configuration."
+msgstr "Im deutschen Meetingmodus läuft die Transkription lokal während der Aufnahme. Bei anderen Aufnahmen startet sie erst mit einem Klick auf Transkribieren. OpenRouter erfordert eine ausdrückliche Cloud-Konfiguration."
+
+msgid "Start German meeting (microphone + system, live local transcription)"
+msgstr "Deutsches Meeting starten (Mikrofon + Systemton, lokal mittranskribieren)"
+
+msgid "Switch to local transcription to start a German meeting."
+msgstr "Wechsle zur lokalen Transkription, um ein deutsches Meeting zu starten."
+
+msgid " · Minutes transcribed: {n}"
+msgstr " · Transkribierte Minuten: {n}"
+
+msgid " · Transcription paused. Retry after stopping."
+msgstr " · Transkription pausiert. Nach dem Stoppen erneut versuchen."
+
+msgid "Transcribing part {n} of {total}"
+msgstr "Transkribiere Abschnitt {n} von {total}"
+
+msgid " · About {seconds} s left"
+msgstr " · Noch etwa {seconds} s"
+
+msgid "Could not save meeting progress. The recording is kept."
+msgstr "Der Zwischenstand konnte nicht gespeichert werden. Die Aufnahme bleibt erhalten."
+
+msgid "Check the local dictionary (UTF-8, up to 180 bytes)."
+msgstr "Bitte prüfe das lokale Wörterbuch (UTF-8, bis zu 180 Byte)."
+
+msgid "Transcript saved. Audio retained for review."
+msgstr "Transkript gespeichert. Die Aufnahme bleibt zur Überprüfung erhalten."
 
 msgid "Transcript"
 msgstr "Transkript"
